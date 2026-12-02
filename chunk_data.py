@@ -1,5 +1,6 @@
 
 import json
+import hashlib
 
 INPUT_FILE = "extracted_sources.jsonl"
 OUTPUT_FILE = "chunks.jsonl"
@@ -14,7 +15,6 @@ def split_into_chunks(text):
 
     while start < len(text):
         end = start + CHUNK_SIZE
-
         chunk = text[start:end].strip()
 
         if chunk:
@@ -23,6 +23,24 @@ def split_into_chunks(text):
         start += CHUNK_SIZE - CHUNK_OVERLAP
 
     return chunks
+
+
+def create_chunk_id(record, chunk_index):
+    unique_value = (
+        record["relative_path"]
+        + "|"
+        + record["record_id"]
+        + "|"
+        + str(record.get("page_number"))
+        + "|"
+        + str(record.get("line_number"))
+        + "|"
+        + str(chunk_index)
+    )
+
+    return hashlib.sha256(
+        unique_value.encode("utf-8")
+    ).hexdigest()
 
 
 def main():
@@ -37,11 +55,16 @@ def main():
             chunks = split_into_chunks(record["text"])
 
             for index, chunk in enumerate(chunks):
+
                 chunk_record = {
                     "source": record["source"],
                     "filename": record["filename"],
                     "relative_path": record["relative_path"],
-                    "chunk_id": f'{record["filename"]}_{index}',
+                    "record_id": record["record_id"],
+                    "page_number": record.get("page_number"),
+                    "line_number": record.get("line_number"),
+                    "metadata": record.get("metadata", {}),
+                    "chunk_id": create_chunk_id(record, index),
                     "chunk_index": index,
                     "text": chunk
                 }
