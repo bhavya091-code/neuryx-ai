@@ -8,7 +8,7 @@ INPUT_FILE = "chunks.jsonl"
 DB_PATH = "./chroma_db"
 COLLECTION_NAME = "neuryx_knowledge"
 
-BATCH_SIZE = 64
+BATCH_SIZE = 256
 
 print("Loading embedding model...")
 model = SentenceTransformer("all-MiniLM-L6-v2")

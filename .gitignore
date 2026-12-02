@@ -16,3 +16,5 @@ chroma_db/
 
 # Generated dataset files
 *.jsonl
+venv/
+.venv/

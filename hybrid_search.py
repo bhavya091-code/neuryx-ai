@@ -1,21 +1,23 @@
-
 import re
+import json
 import sqlite3
+from pathlib import Path
 import chromadb
 from sentence_transformers import SentenceTransformer
-import json
-
 
 # ---------- CONFIGURATION ----------
 
-DB_PATH = "../mwi_dataset/database/mwi_enterprise.db"
+DATASET_DIR = Path("../mwi_dataset")
 VECTOR_DB_PATH = "./chroma_db"
+CHUNKS_FILE = "chunks.jsonl"
 COLLECTION_NAME = "neuryx_knowledge"
 
 MODEL_NAME = "all-MiniLM-L6-v2"
-VECTOR_TOP_K = 5
-SQL_MAX_RESULTS = 5
+VECTOR_TOP_K = 8
+KEYWORD_TOP_K = 20
+SQL_MAX_RESULTS = 15
 
+ID_PATTERN = re.compile(r"\b[A-Z]{2,}-\d+\b")
 
 # ---------- LOAD VECTOR DATABASE ----------
 
@@ -23,56 +25,58 @@ print("Loading embedding model...")
 model = SentenceTransformer(MODEL_NAME)
 
 client = chromadb.PersistentClient(path=VECTOR_DB_PATH)
-
-collection = client.get_collection(
-    name=COLLECTION_NAME
-)
+collection = client.get_collection(name=COLLECTION_NAME)
 
 print("Hybrid search system ready!")
 
 
+def find_sqlite_db(dataset_dir=DATASET_DIR):
+    """Automatically locate any SQLite database inside the dataset folder."""
+    if not dataset_dir.exists():
+        return None
+    for pattern in ("*.db", "*.sqlite", "*.sqlite3"):
+        matches = list(dataset_dir.rglob(pattern))
+        if matches:
+            return matches[0]
+    return None
+
+
+def extract_entity_ids(texts):
+    """Extract structured IDs like CR-208, PAY-8801, EMP-040, INC-102, etc."""
+    ids = set()
+    for text in texts:
+        if text:
+            ids.update(ID_PATTERN.findall(str(text).upper()))
+    return ids
+
+
 # ---------- SQL SEARCH ----------
 
-def sql_search(question):
+def sql_search_by_terms(search_terms, db_path=None, exact_ids=False):
+    """Search every table and column in any SQLite database dynamically."""
+    db_file = db_path or find_sqlite_db()
+    if not db_file or not Path(db_file).exists() or not search_terms:
+        return []
 
-    connection = sqlite3.connect(
-        f"file:{DB_PATH}?mode=ro",
-        uri=True
-    )
-
+    connection = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     cursor = connection.cursor()
 
     results = []
-
-    # Prioritize exact IDs such as PAY-8801 and CR-208.
-    identifiers = re.findall(
-        r"\b[A-Z]{2,}-\d+\b",
-        question.upper()
-    )
-
-    search_terms = identifiers if identifiers else [
-        term for term in re.findall(r"[A-Za-z0-9_-]+", question)
-        if len(term) >= 4
-    ]
+    seen_rows = set()
 
     try:
         tables = cursor.execute("""
-            SELECT name
-            FROM sqlite_master
-            WHERE type = 'table'
-            AND name NOT LIKE 'sqlite_%'
+            SELECT name FROM sqlite_master
+            WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
         """).fetchall()
 
         for table_row in tables:
-
             table = table_row["name"]
-
-            columns = cursor.execute(
-                f'PRAGMA table_info("{table}")'
-            ).fetchall()
-
-            column_names = [column["name"] for column in columns]
+            columns = cursor.execute(f'PRAGMA table_info("{table}")').fetchall()
+            column_names = [col["name"] for col in columns]
+            pk_cols = [col["name"] for col in columns if col["pk"] > 0]
+            pk_col = pk_cols[0] if pk_cols else (column_names[0] if column_names else None)
 
             if not column_names:
                 continue
@@ -82,10 +86,12 @@ def sql_search(question):
 
             for term in search_terms:
                 for column in column_names:
-                    conditions.append(
-                        f'CAST("{column}" AS TEXT) LIKE ?'
-                    )
-                    parameters.append(f"%{term}%")
+                    if exact_ids:
+                        conditions.append(f'UPPER(CAST("{column}" AS TEXT)) = ?')
+                        parameters.append(term.upper())
+                    else:
+                        conditions.append(f'CAST("{column}" AS TEXT) LIKE ?')
+                        parameters.append(f"%{term}%")
 
             if not conditions:
                 continue
@@ -96,85 +102,29 @@ def sql_search(question):
                 + f" LIMIT {SQL_MAX_RESULTS}"
             )
 
-            rows = cursor.execute(
-                query, parameters
-            ).fetchall()
+            rows = cursor.execute(query, parameters).fetchall()
 
             for row in rows:
-                results.append({
-                    "table": table,
-                    "data": dict(row)
-                })
-
+                row_dict = dict(row)
+                pk_val = row_dict.get(pk_col, "") if pk_col else ""
+                row_sig = (table, json.dumps(row_dict, sort_keys=True, default=str))
+                if row_sig not in seen_rows:
+                    seen_rows.add(row_sig)
+                    results.append({
+                        "table": table,
+                        "primary_key": pk_val,
+                        "citation": f"[SQL: {table}:{pk_val}]" if pk_val != "" else f"[SQL: {table}]",
+                        "data": row_dict
+                    })
     finally:
         connection.close()
 
     return results
-
-def sql_lookup_payouts(payout_ids):
-
-    if not payout_ids:
-        return []
-
-    connection = sqlite3.connect(
-        f"file:{DB_PATH}?mode=ro",
-        uri=True
-    )
-
-    connection.row_factory = sqlite3.Row
-    cursor = connection.cursor()
-
-    results = []
-
-    try:
-        for payout_id in payout_ids:
-
-            query = """
-            SELECT
-                creators.creator_id,
-                creators.handle,
-                creators.kyc_status,
-                payouts.payout_id,
-                payouts.gross_inr,
-                payouts.net_inr,
-                payouts.status,
-                payouts.paid_at,
-                employees.name AS approver_name,
-                employees.role AS approver_role
-
-            FROM payouts
-
-            JOIN creators
-                ON creators.creator_id = payouts.creator_id
-
-            LEFT JOIN employees
-                ON payouts.approved_by = employees.emp_id
-
-            WHERE payouts.payout_id = ?
-            """
-
-            rows = cursor.execute(
-                query, (payout_id,)
-            ).fetchall()
-
-            for row in rows:
-                results.append({
-                    "table": "payouts",
-                    "data": dict(row),
-                    "citation": f"[SQL: payouts:{payout_id}]"
-                })
-
-    finally:
-        connection.close()
-
-    return results
-
 
 
 # ---------- VECTOR SEARCH ----------
 
-def vector_search(question):
-
+def vector_search(question, top_k=VECTOR_TOP_K):
     question_embedding = model.encode(
         question,
         normalize_embeddings=True
@@ -182,18 +132,15 @@ def vector_search(question):
 
     results = collection.query(
         query_embeddings=[question_embedding],
-        n_results=VECTOR_TOP_K
+        n_results=top_k
     )
 
     retrieved = []
-
     if not results["ids"] or not results["ids"][0]:
         return retrieved
 
     for index in range(len(results["ids"][0])):
-
         metadata = results["metadatas"][0][index]
-
         retrieved.append({
             "text": results["documents"][0][index],
             "source": metadata.get("source"),
@@ -207,67 +154,47 @@ def vector_search(question):
     return retrieved
 
 
+# ---------- KEYWORD & ENTITY CHUNK SEARCH ----------
 
-def keyword_search(question):
-    import json
-    import re
-
+def keyword_search(question, extra_ids=None, top_k=KEYWORD_TOP_K):
     stop_words = {
-        "which", "what", "when", "where", "who", "whom",
-        "the", "and", "for", "from", "with", "that",
-        "this", "was", "were", "are", "has", "have",
-        "does", "did", "give", "explain", "identify",
-        "specific", "specifically", "name"
+        "which", "what", "when", "where", "who", "whom", "whose",
+        "the", "and", "for", "from", "with", "that", "this",
+        "was", "were", "are", "has", "have", "had", "does", "did",
+        "give", "explain", "identify", "specific", "specifically",
+        "name", "show", "tell", "about", "into", "their", "there"
     }
 
     question_terms = [
         word.lower()
-        for word in re.findall(r"[A-Za-z0-9_-]+", question)
+        for word in re.findall(r"[A-Za-z0-9_./:-]+", question)
         if len(word) >= 3 and word.lower() not in stop_words
     ]
 
-    # Find exact IDs such as PAY-8801, CR-208 and EMP-040.
-    identifiers = re.findall(
-        r"\b[A-Z]{2,}-[A-Z0-9-]+\b",
-        question
-    )
+    identifiers = extract_entity_ids([question])
+    if extra_ids:
+        identifiers.update(extra_ids)
+
+    if not Path(CHUNKS_FILE).exists():
+        return []
 
     matches = []
-
-    with open("chunks.jsonl", "r", encoding="utf-8") as file:
+    with open(CHUNKS_FILE, "r", encoding="utf-8") as file:
         for line in file:
             chunk = json.loads(line)
-            content = chunk.get("text", "").lower()
-
+            content = chunk.get("text", "")
+            content_lower = content.lower()
             score = 0
 
-            # Exact IDs get much higher priority.
+            # Exact structured IDs (e.g., CR-208, PAY-8801, EMP-040) get high priority
             for identifier in identifiers:
-                if identifier.lower() in content:
-                    score += 20
+                if identifier.lower() in content_lower:
+                    score += 25
 
-            # Also match meaningful words from the question.
+            # Technical/file/URI tokens (e.g., s3://..., .tar.gz, .csv, ACL actions)
             for term in set(question_terms):
-                if term in content:
-                    score += 1
-                
-            # Give cloud-security evidence higher priority.
-            cloud_terms = [
-                "s3://mwi-staging-webrtc-sdk-01",
-                "webrtc_sdk_v3_internal.tar.gz",
-                "payout_ledger_q3_2026.csv",
-                "PUT_BUCKET_ACL",
-                "public-read",
-                "GET_OBJECT",
-                "anonymous"
-            ]
-
-            if any(word in question.lower() for word in
-                   ["cloud", "bucket", "s3", "security", "pii", "sdk", "acl"]):
-                for term in cloud_terms:
-                    if term.lower() in content:
-                        score += 20
-
+                if term in content_lower:
+                    score += 5 if any(c in term for c in ("_", "-", "/", ".")) else 2
 
             if score > 0:
                 matches.append({
@@ -275,95 +202,53 @@ def keyword_search(question):
                     "keyword_score": score
                 })
 
-    matches.sort(
-        key=lambda item: item["keyword_score"],
-        reverse=True
-    )
-
-    # Keep the strongest evidence for each source record.
-    matches.sort(
-        key=lambda item: item["keyword_score"],
-        reverse=True
-    )
-
-    cloud_question = any(
-        word in question.lower()
-        for word in ["cloud", "bucket", "s3", "security", "pii", "sdk", "acl"]
-    )
-
-    if cloud_question:
-        cloud_terms = [
-            "mwi-staging-webrtc-sdk-01",
-            "webrtc_sdk_v3_internal.tar.gz",
-            "payout_ledger_q3_2026.csv",
-            "PUT_BUCKET_ACL",
-            "public-read",
-            "GET_OBJECT",
-            "anonymous"
-        ]
-
-        matches = [
-            item for item in matches
-            if any(
-                term.lower() in item.get("text", "").lower()
-                for term in cloud_terms
-            )
-        ]
-
-    return matches[:30]
-
-def search_related_creator_evidence(sql_results):
-    import json
-
-    creator_ids = set()
-
-    # Extract creator IDs from SQL results.
-    for result in sql_results:
-        data = result.get("data", {})
-
-        creator_id = data.get("creator_id")
-
-        if creator_id:
-            creator_ids.add(creator_id)
-
-    matches = []
-
-    if not creator_ids:
-        return matches
-
-    # Search all extracted chunks for those creator IDs.
-    with open("chunks.jsonl", "r", encoding="utf-8") as file:
-        for line in file:
-            chunk = json.loads(line)
-            content = chunk.get("text", "")
-
-            for creator_id in creator_ids:
-                if creator_id.lower() in content.lower():
-                    matches.append(chunk)
-                    break
-
-    return matches[:30]
+    matches.sort(key=lambda item: item["keyword_score"], reverse=True)
+    return matches[:top_k]
 
 
-
-# ---------- COMBINED SEARCH ----------
-
-
+# ---------- COMBINED TWO-HOP HYBRID SEARCH ----------
 
 def hybrid_search(question):
-
-    print("\nSearching vector database...")
+    # Hop 1: Semantic vector search + initial keyword search
     vector_results = vector_search(question)
-
-    print("Searching exact keywords...")
     keyword_results = keyword_search(question)
 
-    # Combine results without duplicating the same record
-    combined = []
-    seen = set()
+    question_ids = extract_entity_ids([question])
+    if question_ids:
+        sql_results = sql_search_by_terms(sorted(question_ids), exact_ids=True)
+    else:
+        terms = [
+            t for t in re.findall(r"[A-Za-z0-9_-]+", question)
+            if len(t) >= 4
+        ]
+        sql_results = sql_search_by_terms(terms[:8], exact_ids=False)
 
-    for result in vector_results + keyword_results:
+    # Hop 2: Discover connected entity IDs across initial documents and SQL rows
+    discovered_ids = set(question_ids)
+    for item in vector_results[:5] + keyword_results[:8]:
+        discovered_ids.update(extract_entity_ids([item.get("text", "")]))
+    for row in sql_results:
+        discovered_ids.update(extract_entity_ids(row.get("data", {}).values()))
 
+    # Expand SQL and chunk evidence using all discovered entity IDs
+    if discovered_ids:
+        extra_sql = sql_search_by_terms(sorted(discovered_ids), exact_ids=True)
+        seen_sql = {(r["table"], str(r["data"])) for r in sql_results}
+        for r in extra_sql:
+            sig = (r["table"], str(r["data"]))
+            if sig not in seen_sql:
+                seen_sql.add(sig)
+                sql_results.append(r)
+
+        hop2_chunks = keyword_search(question, extra_ids=discovered_ids, top_k=KEYWORD_TOP_K)
+    else:
+        hop2_chunks = keyword_results
+
+    # Deduplicate and combine all document/log/email/Slack evidence
+    combined_docs = []
+    seen_docs = set()
+
+    for result in vector_results + hop2_chunks:
         key = (
             result.get("filename"),
             result.get("record_id"),
@@ -371,86 +256,8 @@ def hybrid_search(question):
             result.get("line_number"),
             result.get("text")
         )
+        if key not in seen_docs:
+            seen_docs.add(key)
+            combined_docs.append(result)
 
-        if key not in seen:
-            seen.add(key)
-            combined.append(result)
-
-    # Find payout IDs in all retrieved evidence
-    payout_ids = set()
-
-    for result in combined:
-        found_ids = re.findall(
-            r"\bPAY-\d+\b",
-            result.get("text", "").upper()
-        )
-        payout_ids.update(found_ids)
-
-    print("\nSearching SQL database...")
-
-    if payout_ids:
-        sql_results = sql_lookup_payouts(
-            sorted(payout_ids)
-        )
-    else:
-        sql_results = sql_search(question)
-    is_payout_question = any(
-    word in question.lower()
-    for word in ["payout", "creator", "kyc", "payment", "disbursement"]
-)
-
-    if is_payout_question:
-        related_results = search_related_creator_evidence(sql_results)
-    else:
-        related_results = []
-    return sql_results, vector_results + related_results
-    
-
-
-
-# ---------- MAIN PROGRAM ----------
-
-def main():
-
-    print("\n===== NEURYX AI HYBRID SEARCH =====")
-    print("Type 'exit' to stop.")
-
-    while True:
-
-        question = input("\nEnter your question: ").strip()
-
-        if question.lower() == "exit":
-            break
-
-        if not question:
-            print("Please enter a question.")
-            continue
-
-        sql_results, vector_results = hybrid_search(question)
-
-        print("\n===== SQL RESULTS =====")
-
-        if not sql_results:
-            print("No matching database records found.")
-
-        for index, result in enumerate(sql_results, start=1):
-            print(f"\nSQL Result {index}")
-            print("Table:", result["table"])
-            print("Data:", result["data"])
-
-        print("\n===== VECTOR RESULTS =====")
-
-        if not vector_results:
-            print("No relevant documents found.")
-
-        for index, result in enumerate(vector_results, start=1):
-            print(f"\nVector Result {index}")
-            print("Source:", result["source"])
-            print("File:", result["filename"])
-            print("Record ID:", result["record_id"])
-            print("Distance:", round(result["distance"], 4))
-            print("Content:", result["text"][:700])
-
-
-if __name__ == "__main__":
-    main()
+    return sql_results, combined_docs[:25]

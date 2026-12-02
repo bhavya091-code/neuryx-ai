@@ -1,114 +1,102 @@
-
 from hybrid_search import hybrid_search
 from answer_generator import generate_answer
 
 
-def format_evidence(sql_results, vector_results):
-    evidence = []
+def build_citation(result):
+    source = str(result.get("source", "")).lower()
+    filename = result.get("filename", "")
+    record_id = str(result.get("record_id", ""))
+    page = result.get("page_number")
+    line = result.get("line_number")
 
-    # Add SQL database results
-    evidence.append("===== SQL DATABASE RESULTS =====")
+    if page is not None:
+        return f"[DOC: {filename}#p{page}]"
+    if record_id.startswith("EM-") or source == "emails":
+        return f"[EMAIL: {record_id}]"
+    if record_id.startswith("SL-") or source == "slack":
+        return f"[SLACK: {record_id}]"
+    if line is not None:
+        return f"[LOG: {filename}:{line}]"
+    return f"[DOC: {filename} ({record_id})]"
+
+
+def format_evidence(sql_results, vector_results):
+    evidence = ["===== SQL DATABASE RESULTS ====="]
 
     for result in sql_results:
-        table = result["table"]
-        data = result["data"]
-
+        table = result.get("table", "unknown")
+        citation = result.get("citation", f"[SQL: {table}]")
+        data = result.get("data", {})
         evidence.append(
+            f"Citation: {citation}\n"
             f"Table: {table}\n"
             f"Database record: {data}"
         )
 
-    # Add document, email, Slack and log results
     evidence.append("\n===== DOCUMENT AND COMMUNICATION RESULTS =====")
 
     for result in vector_results:
-        source = result.get("source", "")
-        filename = result.get("filename", "")
-        record_id = result.get("record_id", "")
-        page = result.get("page_number")
-        line = result.get("line_number")
-        content = result.get("text", "")
-
-        # Build the correct citation format
-        if source == "documents" and page:
-            citation = f"[DOC: {filename}#p{page}]"
-
-        elif source == "emails" and str(record_id).startswith("EM-"):
-            citation = f"[EMAIL: {record_id}]"
-
-        elif source == "slack" and str(record_id).startswith("SL-"):
-            citation = f"[SLACK: {record_id}]"
-
-        elif source == "logs" and line:
-            citation = f"[LOG: {filename}:{line}]"
-
-        else:
-            citation = "[SOURCE: citation details unavailable]"
-
+        citation = build_citation(result)
         evidence.append(
-            f"Source: {source}\n"
+            f"Source: {result.get('source', '')}\n"
             f"Citation: {citation}\n"
-            f"Content: {content}"
+            f"Content: {result.get('text', '')}"
         )
 
     return "\n\n".join(evidence)
 
 
-def ask_neuryx(question):
-
+def ask_neuryx(question, chat_history):
     print("\nSearching the knowledge base...")
+    sql_results, doc_results = hybrid_search(question)
 
-    # Search SQL and vector database
-    sql_results, vector_results = hybrid_search(question)
-    print("\n===== RETRIEVAL DEBUG =====")
+    print(f"Retrieved {len(sql_results)} SQL rows and {len(doc_results)} document/log records.")
 
-    print("\nSQL RECORDS:")
-    for result in sql_results:
-        print(result)
-
-    print("\nVECTOR RECORDS:")
-    for result in vector_results:
-        print("Source:", result.get("source"))
-        print("File:", result.get("filename"))
-        print("Record ID:", result.get("record_id"))
-        print("Text:", result.get("text", "")[:400])
-        print("-" * 50)
-
-    # Combine the evidence
-    evidence = format_evidence(sql_results, vector_results)
-
-    if not sql_results and not vector_results:
+    if not sql_results and not doc_results:
         print("\nNo relevant evidence found.")
         return
 
-    print("Generating answer with Gemini...")
+    evidence = format_evidence(sql_results, doc_results)
 
-    # Generate answer using Gemini
-    answer = generate_answer(question, evidence)
+    print("Generating answer with Gemini...")
+    answer = generate_answer(question, evidence, chat_history=chat_history)
+
+    chat_history.append({"question": question, "answer": answer})
 
     print("\n===== NEURYX AI ANSWER =====\n")
     print(answer)
 
+def read_multiline_question():
+    print("\nAsk a question (press Enter twice to submit, or type 'exit'):")
+    lines = []
+    while True:
+        line = input("> " if not lines else "  ")
+        if not lines and line.lower().strip() == "exit":
+            return "exit"
+        if line == "":
+            if lines:
+                break
+            continue
+        lines.append(line)
+    return " ".join(lines)
 
 if __name__ == "__main__":
-
     print("================================")
     print("       NEURYX AI CHATBOT")
     print("================================")
 
-    while True:
-        question = input("\nAsk a question (or type 'exit'): ")
+    history = []
 
-        if question.lower().strip() == "exit":
+    while True:
+        question = read_multiline_question()
+
+        if question == "exit":
             print("Neuryx AI stopped.")
             break
 
-        if not question.strip():
-            continue
-
         try:
-            ask_neuryx(question)
-
+            ask_neuryx(question, history)
         except Exception as error:
             print("\nSomething went wrong:")
             print(error)
+

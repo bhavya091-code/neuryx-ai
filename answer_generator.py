@@ -1,58 +1,50 @@
-
 import os
 from dotenv import load_dotenv
 from google import genai
 
-# Load environment variables
 load_dotenv()
 
-# Connect to Gemini
 api_key = os.getenv("GEMINI_API_KEY")
-
 if not api_key:
     raise ValueError("GEMINI_API_KEY not found in .env file")
 
 client = genai.Client(api_key=api_key)
-
 MODEL_NAME = "gemini-3.5-flash-lite"
 
 
-def generate_answer(question, evidence):
+def generate_answer(question, evidence, chat_history=None):
+    history_block = ""
+    if chat_history:
+        formatted_turns = "\n".join(
+            f"User: {turn['question']}\nAssistant: {turn['answer']}"
+            for turn in chat_history[-3:]
+        )
+        history_block = f"\nRECENT CONVERSATION CONTEXT:\n{formatted_turns}\n"
 
     prompt = f"""
 You are Neuryx AI, an enterprise investigation assistant.
-
-Your job is to answer questions using only the evidence provided below.
-
+Answer the user's question accurately using ONLY the retrieved evidence below.
+{history_block}
 USER QUESTION:
 {question}
 
 RETRIEVED EVIDENCE:
 {evidence}
 
-IMPORTANT RULES:
-
-1. Use only the retrieved evidence.
-2. Never invent names, amounts, dates, decisions or facts.
-3. Include citations next to the claims they support.
-4. Use these citation formats:
-   Documents: [DOC: filename#p2]
-   Database: [SQL: table:primary_key]
-   Logs: [LOG: filename:line_number]
-   Emails: [EMAIL: email_id]
-   Slack: [SLACK: message_id]
-5. If evidence is insufficient, clearly say what is missing.
-6. If sources conflict, explain the conflict.
-7. Give a clear, structured answer.
-8. Do not create fake citations.
-9. Carefully identify exactly what the question asks about.
-10. Approval of a financial report is NOT the same as approval
-    of a creator payout.
-11. When a SQL JOIN provides an approver_name for a payout,
-    use that name as the evidence for who approved the payout.
-12. Do not include unrelated approvals in the final answer.
-13. Answer the exact question first, then provide supporting details.
-14. Keep the answer concise but include all relevant citations.
+STRICT INVESTIGATION RULES:
+1. Use ONLY facts explicitly present in the retrieved evidence. Never invent names, amounts, dates, IDs, or decisions.
+2. Place exact citations immediately next to every claim they support using ONLY the citation tags provided in the evidence:
+   - Documents: [DOC: filename#p2]
+   - Database: [SQL: table:primary_key]
+   - Logs / JSON / CSV: [LOG: filename:line_number]
+   - Emails: [EMAIL: email_id]
+   - Slack: [SLACK: message_id]
+3. Never invent or alter citation tags.
+4. Distinguish carefully between general policy/report approvals and specific transaction, payout, or configuration approvals.
+5. When a database record references an employee or approver ID (e.g., EMP-040), cross-reference the employee table in the evidence to include their full name and role.
+6. If sources conflict (e.g., a policy rule vs. an actual database state or override email), highlight the conflict clearly.
+7. If the retrieved evidence is insufficient to answer part or all of the question, state explicitly what is missing.
+8. Lead with a direct, structured answer to the exact question asked, followed by a "Supporting Evidence" breakdown grouped by source type.
 
 Write the final answer:
 """
@@ -61,9 +53,4 @@ Write the final answer:
         model=MODEL_NAME,
         contents=prompt
     )
-
     return response.text
-
-
-if __name__ == "__main__":
-    print("Neuryx AI answer generator loaded successfully.")

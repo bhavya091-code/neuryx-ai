@@ -1,4 +1,4 @@
-
+import sys
 import json
 import csv
 import re
@@ -7,7 +7,7 @@ from pathlib import Path
 from pypdf import PdfReader
 from docx import Document
 
-DATASET_PATH = Path("../mwi_dataset")
+DEFAULT_DATASET_PATH = Path("../mwi_dataset")
 OUTPUT_FILE = "extracted_sources.jsonl"
 
 SUPPORTED_EXTENSIONS = {
@@ -35,6 +35,9 @@ def get_record_id(record, fallback):
         if record.get(key) is not None:
             return str(record[key])
 
+    for key,val in record.items():
+        if key.lower().endswith("_id") and val is not None:
+            return str(val)
     return fallback
 
 def make_text(record):
@@ -45,7 +48,7 @@ def make_text(record):
 
     return json.dumps(record, ensure_ascii=False, indent=2)
 
-def make_record(source, file_path, text, record_id,
+def make_record(source, file_path, dataset_root, text, record_id,
                 metadata=None, page_number=None,
                 line_number=None):
 
@@ -53,7 +56,7 @@ def make_record(source, file_path, text, record_id,
         "source": source,
         "filename": file_path.name,
         "relative_path": str(
-            file_path.relative_to(DATASET_PATH)
+            file_path.relative_to(dataset_root)
         ),
         "record_id": str(record_id),
         "page_number": page_number,
@@ -62,7 +65,7 @@ def make_record(source, file_path, text, record_id,
         "text": text
     }
 
-def extract_pdf(file_path, source):
+def extract_pdf(file_path, source, dataset_root):
     """Extract each PDF page separately."""
 
     records = []
@@ -75,7 +78,7 @@ def extract_pdf(file_path, source):
             records.append(
                 make_record(
                     source,
-                    file_path,
+                    file_path,dataset_root,
                     text,
                     f"{file_path.stem}-p{page_index + 1}",
                     page_number=page_index + 1
@@ -84,16 +87,12 @@ def extract_pdf(file_path, source):
 
     return records
 
-def extract_docx(file_path, source):
+def extract_docx(file_path, source, dataset_root):
     """Extract DOCX paragraphs."""
 
     doc = Document(str(file_path))
 
-    text = "\n".join(
-        paragraph.text
-        for paragraph in doc.paragraphs
-        if paragraph.text.strip()
-    )
+    text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
 
     if not text.strip():
         return []
@@ -101,13 +100,13 @@ def extract_docx(file_path, source):
     return [
         make_record(
             source,
-            file_path,
+            file_path, dataset_root,
             text,
             file_path.stem
         )
     ]
 
-def extract_json(file_path, source):
+def extract_json(file_path, source, dataset_root):
     """Handle both regular JSON and JSONL files."""
 
     content = file_path.read_text(encoding="utf-8")
@@ -138,10 +137,10 @@ def extract_json(file_path, source):
             records.append(
                 make_record(
                     source,
-                    file_path,
+                    file_path, dataset_root,
                     make_text(item),
                     record_id,
-                    metadata=metadata
+                    metadata=metadata, line_number=index
                 )
             )
 
@@ -173,7 +172,7 @@ def extract_json(file_path, source):
                 records.append(
                     make_record(
                         source,
-                        file_path,
+                        file_path, dataset_root,
                         make_text(item),
                         record_id,
                         metadata=metadata,
@@ -189,7 +188,7 @@ def extract_json(file_path, source):
 
     return records
 
-def extract_csv(file_path, source):
+def extract_csv(file_path, source, dataset_root):
     """Extract every CSV row separately."""
 
     records = []
@@ -208,7 +207,7 @@ def extract_csv(file_path, source):
             records.append(
                 make_record(
                     source,
-                    file_path,
+                    file_path, dataset_root,
                     make_text(row),
                     record_id,
                     metadata=row,
@@ -218,7 +217,7 @@ def extract_csv(file_path, source):
 
     return records
 
-def extract_log(file_path, source):
+def extract_log(file_path, source, dataset_root):
     """Extract log lines individually with line numbers."""
 
     records = []
@@ -231,7 +230,7 @@ def extract_log(file_path, source):
             records.append(
                 make_record(
                     source,
-                    file_path,
+                    file_path, dataset_root,
                     line.strip(),
                     f"{file_path.stem}-line-{line_number}",
                     line_number=line_number
@@ -240,7 +239,7 @@ def extract_log(file_path, source):
 
     return records
 
-def extract_text(file_path, source):
+def extract_text(file_path, source, dataset_root):
     """Extract TXT and Markdown files."""
 
     text = file_path.read_text(encoding="utf-8")
@@ -263,35 +262,35 @@ def extract_text(file_path, source):
     return [
         make_record(
             source,
-            file_path,
+            file_path, dataset_root,
             text,
             record_id
         )
     ]
 
-def load_file(file_path, source):
+def load_file(file_path, source, dataset_root):
     """Choose the correct extraction method."""
 
     extension = file_path.suffix.lower()
 
     try:
         if extension == ".pdf":
-            return extract_pdf(file_path, source)
+            return extract_pdf(file_path, source, dataset_root)
 
         if extension == ".docx":
-            return extract_docx(file_path, source)
+            return extract_docx(file_path, source, dataset_root)
 
         if extension in {".json", ".jsonl"}:
-            return extract_json(file_path, source)
+            return extract_json(file_path, source, dataset_root)
 
         if extension == ".csv":
-            return extract_csv(file_path, source)
+            return extract_csv(file_path, source, dataset_root)
 
         if extension == ".log":
-            return extract_log(file_path, source)
+            return extract_log(file_path, source, dataset_root)
 
         if extension in {".txt", ".md"}:
-            return extract_text(file_path, source)
+            return extract_text(file_path, source, dataset_root)
 
     except Exception as error:
         print(f"Could not process {file_path}: {error}")
@@ -299,37 +298,33 @@ def load_file(file_path, source):
     return []
 
 def main():
+    dataset_root = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_DATASET_PATH
+    if not dataset_root.exists():
+        raise FileNotFoundError(f"Dataset directory not found: {dataset_root}")
     all_records = []
+    print(f"Scanning dataset directory: {dataset_root.resolve()}")
 
-    for source in ["documents", "emails", "slack", "logs"]:
-        source_path = DATASET_PATH / source
+    for file_path in sorted(dataset_root.rglob("*")):
+        if not file_path.is_file():
+            continue
+        if file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            continue
 
-        print(f"\nProcessing source: {source}")
+        rel_parts = file_path.relative_to(dataset_root).parts
+        source = rel_parts[0] if len(rel_parts) > 1 else "root"
 
-        for file_path in sorted(source_path.rglob("*")):
-            if not file_path.is_file():
-                continue
-
-            if file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                continue
-
-            records = load_file(file_path, source)
-            all_records.extend(records)
-
-            print(
-                f"{file_path.name}: "
-                f"{len(records)} records extracted"
-            )
+        records = load_file(file_path, source, dataset_root)
+        all_records.extend(records)
+        print(f"[{source}] {file_path.name}: {len(records)} records extracted")
 
     with open(OUTPUT_FILE, "w", encoding="utf-8") as output:
         for record in all_records:
-            output.write(
-                json.dumps(record, ensure_ascii=False) + "\n"
-            )
+            output.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     print("\n===== EXTRACTION COMPLETE =====")
     print("Total records extracted:", len(all_records))
     print("Output file:", OUTPUT_FILE)
+
 
 if __name__ == "__main__":
     main()
