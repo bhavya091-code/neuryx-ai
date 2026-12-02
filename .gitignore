@@ -1,4 +1,3 @@
-
 # Python virtual environment
 .venv/
 
@@ -14,5 +13,6 @@ chroma_db/
 
 # Model cache
 .cache/
+
 # Generated dataset files
 *.jsonl
