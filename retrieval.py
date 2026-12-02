@@ -4,11 +4,14 @@ from sentence_transformers import SentenceTransformer
 
 DB_PATH = "./chroma_db"
 COLLECTION_NAME = "neuryx_knowledge"
+MODEL_NAME = "all-MiniLM-L6-v2"
+
+TOP_K = 5
 
 print("Loading embedding model...")
+model = SentenceTransformer(MODEL_NAME)
 
-model = SentenceTransformer("all-MiniLM-L6-v2")
-
+print("Connecting to vector database...")
 client = chromadb.PersistentClient(path=DB_PATH)
 
 collection = client.get_collection(
@@ -16,49 +19,82 @@ collection = client.get_collection(
 )
 
 print("Retrieval system ready!")
-print("Total stored chunks:", collection.count())
+print("Total chunks available:", collection.count())
 
 
-def search_knowledge(question, number_of_results=5):
+def search_knowledge(question, top_k=TOP_K):
 
-    # Convert the question into an embedding
+    # Convert the question into an embedding.
     question_embedding = model.encode(
-        [question],
+        question,
         normalize_embeddings=True
     ).tolist()
 
-    # Search ChromaDB
+    # Search for the most relevant chunks.
     results = collection.query(
-        query_embeddings=question_embedding,
-        n_results=min(number_of_results, collection.count())
+        query_embeddings=[question_embedding],
+        n_results=top_k
     )
 
-    print("\n===== SEARCH RESULTS =====")
+    retrieved_chunks = []
 
-    for i in range(len(results["documents"][0])):
+    for index in range(len(results["ids"][0])):
 
-        print(f"\nRESULT {i + 1}")
-        print("-" * 50)
+        metadata = results["metadatas"][0][index]
 
-        print("Source:", results["metadatas"][0][i]["source"])
-        print("File:", results["metadatas"][0][i]["filename"])
-        print("Chunk:", results["metadatas"][0][i]["chunk_index"])
+        chunk = {
+            "text": results["documents"][0][index],
+            "source": metadata.get("source"),
+            "filename": metadata.get("filename"),
+            "relative_path": metadata.get("relative_path"),
+            "record_id": metadata.get("record_id"),
+            "page_number": metadata.get("page_number"),
+            "line_number": metadata.get("line_number"),
+            "distance": results["distances"][0][index]
+        }
 
-        print("\nRelevant text:")
-        print(results["documents"][0][i])
+        retrieved_chunks.append(chunk)
 
-        print("\nDistance:", results["distances"][0][i])
+    return retrieved_chunks
 
 
-while True:
+def main():
 
-    question = input("\nAsk Neuryx a question (type exit to stop): ")
+    print("\n===== NEURYX AI SEARCH =====")
+    print("Type 'exit' to stop.")
 
-    if question.lower() == "exit":
-        print("Exiting Neuryx retrieval system.")
-        break
+    while True:
 
-    if not question.strip():
-        continue
+        question = input("\nEnter your question: ").strip()
 
-    search_knowledge(question)
+        if question.lower() == "exit":
+            print("Closing search system...")
+            break
+
+        if not question:
+            print("Please enter a question.")
+            continue
+
+        results = search_knowledge(question)
+
+        print("\n===== SEARCH RESULTS =====")
+
+        if not results:
+            print("No relevant information found.")
+            continue
+
+        for index, result in enumerate(results, start=1):
+
+            print(f"\n--- Result {index} ---")
+            print("Source:", result["source"])
+            print("File:", result["filename"])
+            print("Record ID:", result["record_id"])
+            print("Page:", result["page_number"])
+            print("Line:", result["line_number"])
+            print("Distance:", round(result["distance"], 4))
+            print("\nContent:")
+            print(result["text"])
+
+
+if __name__ == "__main__":
+    main()
